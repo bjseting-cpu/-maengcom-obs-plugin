@@ -96,15 +96,123 @@ static bool string_list(obs_data_t *reply, const char *key, const char *target, 
 	return found;
 }
 
+static bool recording_can_pause(void)
+{
+	obs_output_t *output = obs_frontend_get_recording_output();
+	bool can_pause = output && obs_output_can_pause(output);
+	if (output)
+		obs_output_release(output);
+	return can_pause;
+}
+
+static void recording_status(obs_data_t *reply)
+{
+	bool active = obs_frontend_recording_active();
+	obs_data_set_bool(reply, "recording", active);
+	obs_data_set_bool(reply, "paused", active && obs_frontend_recording_paused());
+	obs_data_set_bool(reply, "canPause", active && recording_can_pause());
+}
+
+
+/* Enumerate targets on the OBS UI thread. Names are matched exactly. */
+struct target_ctx {
+ obs_data_array_t *array;
+ const char *target;
+ int kind;
+ bool found;
+ const char *scene_name;
+};
+static bool target_match(struct target_ctx *ctx, const char *name)
+{
+ if (!ctx->target) { append_name(ctx->array, name); return false; }
+ if (ctx->found || strcmp(ctx->target, name) != 0) return false;
+ ctx->found = true;
+ return true;
+}
+static void filter_target(obs_source_t *parent, obs_source_t *filter, void *param)
+{
+ struct target_ctx *ctx = param;
+ char label[4096];
+ int n = snprintf(label, sizeof(label), "%s / %s", obs_source_get_name(parent), obs_source_get_name(filter));
+ if (n < 0 || n >= (int)sizeof(label)) return;
+ if (target_match(ctx, label)) obs_source_set_enabled(filter, !obs_source_enabled(filter));
+}
+static bool scene_item_target(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+ UNUSED_PARAMETER(scene);
+ struct target_ctx *ctx = param;
+ obs_source_t *source = obs_sceneitem_get_source(item);
+ char label[4096];
+ int n = snprintf(label, sizeof(label), "%s / %s [%lld]", ctx->scene_name, obs_source_get_name(source), (long long)obs_sceneitem_get_id(item));
+ if (n >= 0 && n < (int)sizeof(label) && target_match(ctx, label))
+  obs_sceneitem_set_visible(item, !obs_sceneitem_visible(item));
+ if (obs_sceneitem_is_group(item)) obs_sceneitem_group_enum_items(item, scene_item_target, ctx);
+ return !ctx->found;
+}
+static bool source_target(obs_source_t *source, struct target_ctx *ctx)
+{
+ const char *name = obs_source_get_name(source);
+ if (!name) return true;
+ uint32_t flags = obs_source_get_output_flags(source);
+ if (ctx->kind == 3) {
+  obs_source_enum_filters(source, filter_target, ctx);
+ } else if ((ctx->kind == 2 && (flags & OBS_SOURCE_AUDIO)) ||
+            (ctx->kind == 4 && (flags & OBS_SOURCE_CONTROLLABLE_MEDIA))) {
+  const char *audio[] = {"Mute toggle", "Volume +5%", "Volume -5%"};
+  const char *media[] = {"Play / Pause", "Stop", "Restart"};
+  for (int i = 0; i < 3; i++) {
+   char label[4096];
+   int n = snprintf(label, sizeof(label), "%s / %s", name, ctx->kind == 2 ? audio[i] : media[i]);
+   if (n < 0 || n >= (int)sizeof(label) || !target_match(ctx, label)) continue;
+   if (ctx->kind == 2) {
+    if (i == 0) obs_source_set_muted(source, !obs_source_muted(source));
+    else { float v = obs_source_get_volume(source) + (i == 1 ? 0.05f : -0.05f); obs_source_set_volume(source, v < 0 ? 0 : (v > 1 ? 1 : v)); }
+   } else if (i == 0) obs_source_media_play_pause(source, obs_source_media_get_state(source) == OBS_MEDIA_STATE_PLAYING);
+   else if (i == 1) obs_source_media_stop(source);
+   else obs_source_media_restart(source);
+  }
+ }
+ return !ctx->found;
+}
+static bool enum_target_source(void *param, obs_source_t *source)
+{
+ return source_target(source, param);
+}
+static bool action_targets(obs_data_t *reply, const char *key, const char *target, int kind)
+{
+ struct target_ctx ctx = {obs_data_array_create(), target, kind, false, NULL};
+ if (kind == 1 || kind == 3) {
+  struct obs_frontend_source_list list = {0};
+  obs_frontend_get_scenes(&list);
+  for (size_t i = 0; i < list.sources.num && !ctx.found; i++) {
+   obs_source_t *source = list.sources.array[i];
+   if (kind == 1) { ctx.scene_name = obs_source_get_name(source); obs_scene_enum_items(obs_scene_from_source(source), scene_item_target, &ctx); }
+   else source_target(source, &ctx);
+  }
+  obs_frontend_source_list_free(&list);
+ }
+ if (kind != 1 && !ctx.found) obs_enum_sources(enum_target_source, &ctx);
+ if (!target) obs_data_set_array(reply, key, ctx.array);
+ obs_data_array_release(ctx.array);
+ return !target || ctx.found;
+}
+
 static void dispatch(const char *request)
 {
 	obs_data_t *reply = obs_data_create();
 	bool ok = true;
-	obs_data_set_string(reply, "version", "0.3.0");
+	obs_data_set_string(reply, "version", "0.3.2");
 	if (strcmp(request, "PING") == 0) {
 		/* version identifies the bridge protocol */
+	} else if (strcmp(request, "STATUS") == 0) {
+		recording_status(reply);
 	} else if (strcmp(request, "SCENES") == 0) {
+		recording_status(reply);
 		source_list(reply, "scenes", NULL, false);
+		action_targets(reply, "visibility", NULL, 1);
+		action_targets(reply, "audio", NULL, 2);
+		action_targets(reply, "filters", NULL, 3);
+		action_targets(reply, "media", NULL, 4);
 		source_list(reply, "transitions", NULL, true);
 		string_list(reply, "collections", NULL, false);
 		string_list(reply, "profiles", NULL, true);
@@ -113,7 +221,15 @@ static void dispatch(const char *request)
 			obs_data_set_string(reply, "current", obs_source_get_name(current));
 			obs_source_release(current);
 		}
-	} else if (strncmp(request, "SWITCH\t", 7) == 0) {
+	} else if (strncmp(request, "VISIBILITY\t", 11) == 0) {
+  ok = action_targets(reply, "visibility", request + 11, 1);
+ } else if (strncmp(request, "AUDIO\t", 6) == 0) {
+  ok = action_targets(reply, "audio", request + 6, 2);
+ } else if (strncmp(request, "FILTER\t", 7) == 0) {
+  ok = action_targets(reply, "filters", request + 7, 3);
+ } else if (strncmp(request, "MEDIA\t", 6) == 0) {
+  ok = action_targets(reply, "media", request + 6, 4);
+ } else if (strncmp(request, "SWITCH\t", 7) == 0) {
 		ok = source_list(reply, "scenes", request + 7, false);
 	} else if (strncmp(request, "TRANSITION\t", 11) == 0) {
 		ok = source_list(reply, "transitions", request + 11, true);
@@ -127,9 +243,14 @@ static void dispatch(const char *request)
 		else
 			obs_frontend_recording_start();
 	} else if (strcmp(request, "PAUSE") == 0) {
-		ok = obs_frontend_recording_active();
-		if (ok)
+		if (!obs_frontend_recording_active()) {
+			obs_data_set_string(reply, "result", "NOT_RECORDING");
+		} else if (!recording_can_pause()) {
+			obs_data_set_string(reply, "result", "PAUSE_UNAVAILABLE");
+		} else {
 			obs_frontend_recording_pause(!obs_frontend_recording_paused());
+			obs_data_set_string(reply, "result", "REQUESTED");
+		}
 	} else if (strcmp(request, "CHAPTER") == 0) {
 		ok = obs_frontend_recording_add_chapter(NULL);
 	} else if (strcmp(request, "STREAM") == 0) {
@@ -227,12 +348,12 @@ static void start_bridge(void)
 	if (pipe_handle == INVALID_HANDLE_VALUE) { obs_log(LOG_WARNING, "Maengcom pipe creation failed"); return; }
 	timer_id = SetTimer(NULL, 0, 35, tick);
 	if (!timer_id) { stop_bridge(); return; }
-	obs_log(LOG_INFO, "Maengcom OBS bridge 0.3.0 ready");
+	obs_log(LOG_INFO, "Maengcom OBS bridge 0.3.2 ready");
 }
 static void menu(void *data)
 {
 	UNUSED_PARAMETER(data);
-	MessageBoxW(NULL, timer_id ? L"Maengcom OBS 0.3.0 - Local bridge ready" : L"Local bridge unavailable", L"Maengcom Launcher", MB_OK | MB_ICONINFORMATION);
+	MessageBoxW(NULL, timer_id ? L"Maengcom OBS 0.3.2 - Local bridge ready" : L"Local bridge unavailable", L"Maengcom Launcher", MB_OK | MB_ICONINFORMATION);
 }
 static void event(enum obs_frontend_event e, void *data)
 {
