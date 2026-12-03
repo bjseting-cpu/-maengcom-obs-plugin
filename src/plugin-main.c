@@ -3,6 +3,7 @@
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
 #include <string.h>
+#include <util/bmem.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <sddl.h>
@@ -27,52 +28,146 @@ static void reset_client(void)
 	client_connected = false;
 	response_size = 0;
 }
+static void append_name(obs_data_array_t *array, const char *name)
+{
+	if (!name)
+		return;
+	obs_data_t *entry = obs_data_create();
+	obs_data_set_string(entry, "name", name);
+	obs_data_array_push_back(array, entry);
+	obs_data_release(entry);
+}
+
+static bool source_list(obs_data_t *reply, const char *key, const char *target, bool transitions)
+{
+	struct obs_frontend_source_list list = {0};
+	if (transitions)
+		obs_frontend_get_transitions(&list);
+	else
+		obs_frontend_get_scenes(&list);
+	bool found = target == NULL;
+	obs_data_array_t *array = obs_data_array_create();
+	for (size_t i = 0; i < list.sources.num; i++) {
+		obs_source_t *source = list.sources.array[i];
+		const char *name = obs_source_get_name(source);
+		if (!name)
+			continue;
+		if (!target) {
+			append_name(array, name);
+		} else if (strcmp(name, target) == 0) {
+			if (transitions)
+				obs_frontend_set_current_transition(source);
+			else
+				obs_frontend_set_current_scene(source);
+			found = true;
+			break;
+		}
+	}
+	if (!target)
+		obs_data_set_array(reply, key, array);
+	obs_data_array_release(array);
+	obs_frontend_source_list_free(&list);
+	return found;
+}
+
+static bool string_list(obs_data_t *reply, const char *key, const char *target, bool profiles)
+{
+	char **names = profiles ? obs_frontend_get_profiles() : obs_frontend_get_scene_collections();
+	bool found = target == NULL;
+	obs_data_array_t *array = obs_data_array_create();
+	for (size_t i = 0; names && names[i]; i++) {
+		if (!target) {
+			append_name(array, names[i]);
+		} else if (strcmp(names[i], target) == 0) {
+			found = true;
+			break;
+		}
+	}
+	if (!target)
+		obs_data_set_array(reply, key, array);
+	obs_data_array_release(array);
+	bfree(names);
+	if (target && found) {
+		if (profiles)
+			obs_frontend_set_current_profile(target);
+		else
+			obs_frontend_set_current_scene_collection(target);
+	}
+	return found;
+}
+
 static void dispatch(const char *request)
 {
 	obs_data_t *reply = obs_data_create();
-	obs_data_set_bool(reply, "ok", true);
+	bool ok = true;
+	obs_data_set_string(reply, "version", "0.3.0");
 	if (strcmp(request, "PING") == 0) {
-		obs_data_set_string(reply, "version", "0.2.0");
-	} else if (strcmp(request, "SCENES") == 0 || strncmp(request, "SWITCH\t", 7) == 0) {
-		struct obs_frontend_source_list scenes = {0};
-		obs_frontend_get_scenes(&scenes);
-		bool listing = strcmp(request, "SCENES") == 0;
-		bool found = false;
-		obs_data_array_t *array = obs_data_array_create();
-		for (size_t i = 0; i < scenes.sources.num; i++) {
-			obs_source_t *source = scenes.sources.array[i];
-			const char *name = obs_source_get_name(source);
-			if (!name) continue;
-			if (listing) {
-				obs_data_t *entry = obs_data_create();
-				obs_data_set_string(entry, "name", name);
-				obs_data_array_push_back(array, entry);
-				obs_data_release(entry);
-			} else if (strcmp(name, request + 7) == 0) {
-				obs_frontend_set_current_scene(source);
-				found = true;
-				break;
-			}
+		/* version identifies the bridge protocol */
+	} else if (strcmp(request, "SCENES") == 0) {
+		source_list(reply, "scenes", NULL, false);
+		source_list(reply, "transitions", NULL, true);
+		string_list(reply, "collections", NULL, false);
+		string_list(reply, "profiles", NULL, true);
+		obs_source_t *current = obs_frontend_get_current_scene();
+		if (current) {
+			obs_data_set_string(reply, "current", obs_source_get_name(current));
+			obs_source_release(current);
 		}
-		if (listing) {
-			obs_data_set_array(reply, "scenes", array);
-			obs_source_t *current = obs_frontend_get_current_scene();
-			if (current) {
-				obs_data_set_string(reply, "current", obs_source_get_name(current));
-				obs_source_release(current);
-			}
-		} else if (!found) {
-			obs_data_set_bool(reply, "ok", false);
-			obs_data_set_string(reply, "error", "SCENE_NOT_FOUND");
-		}
-		obs_data_array_release(array);
-		obs_frontend_source_list_free(&scenes);
+	} else if (strncmp(request, "SWITCH\t", 7) == 0) {
+		ok = source_list(reply, "scenes", request + 7, false);
+	} else if (strncmp(request, "TRANSITION\t", 11) == 0) {
+		ok = source_list(reply, "transitions", request + 11, true);
+	} else if (strncmp(request, "COLLECTION\t", 11) == 0) {
+		ok = string_list(reply, "collections", request + 11, false);
+	} else if (strncmp(request, "PROFILE\t", 8) == 0) {
+		ok = string_list(reply, "profiles", request + 8, true);
+	} else if (strcmp(request, "RECORD") == 0) {
+		if (obs_frontend_recording_active())
+			obs_frontend_recording_stop();
+		else
+			obs_frontend_recording_start();
+	} else if (strcmp(request, "PAUSE") == 0) {
+		ok = obs_frontend_recording_active();
+		if (ok)
+			obs_frontend_recording_pause(!obs_frontend_recording_paused());
+	} else if (strcmp(request, "CHAPTER") == 0) {
+		ok = obs_frontend_recording_add_chapter(NULL);
+	} else if (strcmp(request, "STREAM") == 0) {
+		if (obs_frontend_streaming_active())
+			obs_frontend_streaming_stop();
+		else
+			obs_frontend_streaming_start();
+	} else if (strcmp(request, "VIRTUALCAM") == 0) {
+		if (obs_frontend_virtualcam_active())
+			obs_frontend_stop_virtualcam();
+		else
+			obs_frontend_start_virtualcam();
+	} else if (strcmp(request, "REPLAY") == 0) {
+		if (obs_frontend_replay_buffer_active())
+			obs_frontend_replay_buffer_stop();
+		else
+			obs_frontend_replay_buffer_start();
+	} else if (strcmp(request, "REPLAYSAVE") == 0) {
+		ok = obs_frontend_replay_buffer_active();
+		if (ok)
+			obs_frontend_replay_buffer_save();
+	} else if (strcmp(request, "STUDIO") == 0) {
+		obs_frontend_set_preview_program_mode(!obs_frontend_preview_program_mode_active());
+	} else if (strcmp(request, "TAKE") == 0) {
+		ok = obs_frontend_preview_program_mode_active();
+		if (ok)
+			obs_frontend_preview_program_trigger_transition();
+	} else if (strcmp(request, "SCREENSHOT") == 0) {
+		obs_frontend_take_screenshot();
 	} else {
-		obs_data_set_bool(reply, "ok", false);
-		obs_data_set_string(reply, "error", "UNKNOWN_COMMAND");
+		ok = false;
 	}
+	obs_data_set_bool(reply, "ok", ok);
+	if (!ok)
+		obs_data_set_string(reply, "error", "UNSUPPORTED_OR_UNAVAILABLE");
 	const char *json = obs_data_get_json(reply);
-	if (!json || strlen(json) >= LIMIT) json = "{\"ok\":false,\"error\":\"RESPONSE_TOO_LARGE\"}";
+	if (!json || strlen(json) >= LIMIT)
+		json = "{\"ok\":false,\"error\":\"RESPONSE_TOO_LARGE\"}";
 	response_size = (DWORD)strlen(json);
 	memcpy(response, json, response_size);
 	obs_data_release(reply);
@@ -132,12 +227,12 @@ static void start_bridge(void)
 	if (pipe_handle == INVALID_HANDLE_VALUE) { obs_log(LOG_WARNING, "Maengcom pipe creation failed"); return; }
 	timer_id = SetTimer(NULL, 0, 35, tick);
 	if (!timer_id) { stop_bridge(); return; }
-	obs_log(LOG_INFO, "Maengcom OBS bridge 0.2.0 ready");
+	obs_log(LOG_INFO, "Maengcom OBS bridge 0.3.0 ready");
 }
 static void menu(void *data)
 {
 	UNUSED_PARAMETER(data);
-	MessageBoxW(NULL, timer_id ? L"Maengcom OBS 0.2.0 - Local bridge ready" : L"Local bridge unavailable", L"Maengcom Launcher", MB_OK | MB_ICONINFORMATION);
+	MessageBoxW(NULL, timer_id ? L"Maengcom OBS 0.3.0 - Local bridge ready" : L"Local bridge unavailable", L"Maengcom Launcher", MB_OK | MB_ICONINFORMATION);
 }
 static void event(enum obs_frontend_event e, void *data)
 {
